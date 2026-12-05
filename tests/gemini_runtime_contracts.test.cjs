@@ -1458,6 +1458,212 @@ test('full-size download button fails closed for missing, ambiguous, and multi-i
     );
 });
 
+function matchGeminiSimpleSelector(el, part) {
+    if (!part) return false;
+    if (part === '*') return true;
+    if (part.startsWith('.')) {
+        return String(el.className || '').split(/\s+/).includes(part.slice(1));
+    }
+    const attrMatch = /^\[([^\]=~^$*|]+)\s*([*^$~|]?=)\s*["']?([^"'\]]+)["']?\s*(i)?\]$/.exec(part);
+    if (attrMatch) {
+        const [, name, operator, rawValue, insensitive] = attrMatch;
+        let actual = String(typeof el.getAttribute === 'function' ? (el.getAttribute(name) || '') : '');
+        let expected = rawValue;
+        if (insensitive) {
+            actual = actual.toLowerCase();
+            expected = expected.toLowerCase();
+        }
+        if (operator === '*=') return actual.includes(expected);
+        if (operator === '^=') return actual.startsWith(expected);
+        if (operator === '$=') return actual.endsWith(expected);
+        if (operator === '~=') return actual.split(/\s+/).includes(expected);
+        if (operator === '|=') return actual === expected || actual.startsWith(`${expected}-`);
+        return actual === expected;
+    }
+    return String(el.tagName || '').toUpperCase() === part.toUpperCase();
+}
+
+function createGeminiDomElement({
+    tag = 'DIV',
+    classes = [],
+    attrs = {},
+    text = '',
+    children = [],
+    src,
+    currentSrc,
+    complete,
+    naturalWidth,
+    naturalHeight,
+} = {}) {
+    const element = {
+        tagName: String(tag).toUpperCase(),
+        className: classes.join(' '),
+        innerText: text,
+        textContent: text,
+        children,
+        parentElement: null,
+        getAttribute(name) {
+            if (name === 'class') return element.className;
+            return Object.prototype.hasOwnProperty.call(attrs, name) ? String(attrs[name]) : '';
+        },
+        matches(selectorText) {
+            return String(selectorText || '')
+                .split(',')
+                .some((part) => matchGeminiSimpleSelector(element, part.trim()));
+        },
+        querySelectorAll(selectorText) {
+            const parts = String(selectorText || '').split(',').map((part) => part.trim()).filter(Boolean);
+            const found = [];
+            const walk = (node) => {
+                for (const child of node.children || []) {
+                    if (parts.some((part) => matchGeminiSimpleSelector(child, part))) found.push(child);
+                    walk(child);
+                }
+            };
+            walk(element);
+            return found;
+        },
+        querySelector(selectorText) {
+            return element.querySelectorAll(selectorText)[0] || null;
+        },
+        contains(other) {
+            let cursor = other;
+            while (cursor) {
+                if (cursor === element) return true;
+                cursor = cursor.parentElement;
+            }
+            return false;
+        },
+        getBoundingClientRect() {
+            return { width: 50, height: 24 };
+        },
+    };
+    if (src !== undefined) element.src = src;
+    if (currentSrc !== undefined) element.currentSrc = currentSrc;
+    if (complete !== undefined) element.complete = complete;
+    if (naturalWidth !== undefined) element.naturalWidth = naturalWidth;
+    if (naturalHeight !== undefined) element.naturalHeight = naturalHeight;
+    for (const child of children) child.parentElement = element;
+    return element;
+}
+
+test('Luminous mixed attachment chip ignores action-button chrome and keeps image projection intact', () => {
+    const imageSrc = 'blob:https://gemini.google.com/luminous-image-1';
+    const image = createGeminiDomElement({
+        tag: 'IMG',
+        src: imageSrc,
+        currentSrc: imageSrc,
+        complete: true,
+        naturalWidth: 512,
+        naturalHeight: 512,
+    });
+    const closeButton = createGeminiDomElement({
+        tag: 'GEM-ICON-BUTTON',
+        classes: ['gem-attachment-close-button'],
+        children: [createGeminiDomElement({ tag: 'MAT-ICON', text: 'close' })],
+    });
+    const actionButtons = createGeminiDomElement({
+        tag: 'DIV',
+        classes: ['gem-attachment-action-buttons'],
+        children: [closeButton],
+    });
+    const mediaAttachment = createGeminiDomElement({
+        tag: 'GEM-MEDIA-ATTACHMENT',
+        classes: ['gem-attachment', 'gem-attachment-tile', 'lm-enabled'],
+        children: [
+            createGeminiDomElement({
+                tag: 'MAT-BASIC-CHIP',
+                children: [image, actionButtons],
+            }),
+        ],
+    });
+    const imageChip = createGeminiDomElement({
+        tag: 'UPLOADER-FILE-PREVIEW',
+        classes: ['file-preview-chip'],
+        children: [
+            createGeminiDomElement({
+                tag: 'DIV',
+                classes: ['file-preview-container', 'lm-enabled'],
+                children: [mediaAttachment],
+            }),
+        ],
+    });
+    const root = createGeminiDomElement({
+        tag: 'FORM',
+        children: [
+            createGeminiDomElement({
+                tag: 'DIV',
+                classes: ['text-input-field', 'with-file-preview', 'with-toolbox-drawer'],
+                children: [
+                    createGeminiDomElement({
+                        tag: 'UPLOADER-FILE-PREVIEW',
+                        classes: ['file-preview-chip'],
+                        text: 'source-8f813507',
+                    }),
+                    createGeminiDomElement({
+                        tag: 'UPLOADER-FILE-PREVIEW',
+                        classes: ['file-preview-chip'],
+                        text: 'deck_plan.schema',
+                    }),
+                    imageChip,
+                ],
+            }),
+        ],
+    });
+
+    const projection = projectGeminiAttachments(
+        root,
+        ['source-8f813507.md', 'deck_plan.schema.md'],
+        {},
+        () => true,
+    );
+    assert.equal(projection.observedDocuments, 2);
+    assert.equal(projection.missingDocuments, 0);
+    assert.equal(projection.unexpectedDocuments, 0);
+    assert.equal(projection.unmatchedDocCount, 0);
+    assert.equal(projection.imageCount, 1);
+    assert.equal(projection.allImagesLoaded, true);
+    assert.deepEqual(geminiPreClickVerify(
+        root,
+        ['source-8f813507.md', 'deck_plan.schema.md'],
+        1,
+        {},
+        () => true,
+    ), { ok: true });
+});
+
+test('Luminous empty composer shells are not counted as unmatched documents', () => {
+    const root = createGeminiDomElement({
+        tag: 'FORM',
+        children: [
+            createGeminiDomElement({
+                tag: 'DIV',
+                classes: ['text-input-field', 'with-file-preview'],
+                children: [
+                    createGeminiDomElement({ tag: 'DIV', classes: ['attachment-preview-wrapper'] }),
+                ],
+            }),
+        ],
+    });
+
+    const projection = projectGeminiAttachments(root, ['report.md'], {}, () => true);
+    assert.equal(projection.unmatchedDocCount, 0);
+    assert.equal(projection.unexpectedDocuments, 0);
+});
+
+test('Luminous spaced dedup suffix stays exact while boundary lookalikes remain rejected', () => {
+    assert.equal(geminiMatchesExactFilename('source-8f813507 (1)', 'source-8f813507.md'), true);
+    assert.equal(geminiMatchesExactFilename('source-8f813507\n(1)', 'source-8f813507.md'), false);
+    assert.equal(geminiMatchesExactFilename('source-8f813507(1)', 'source-8f813507.md'), true);
+    assert.equal(geminiMatchesExactFilename('source-8f813507 (12).md', 'source-8f813507.md'), true);
+    assert.equal(geminiMatchesExactFilename('source-8f813507 (20240101-120000).md', 'source-8f813507.md'), true);
+    assert.equal(geminiMatchesExactFilename('source-8f813507 (0)', 'source-8f813507.md'), false);
+    assert.equal(geminiMatchesExactFilename('source-8f813507 (abc)', 'source-8f813507.md'), false);
+    assert.equal(geminiMatchesExactFilename('source-8f813507-extra', 'source-8f813507.md'), false);
+    assert.equal(geminiMatchesExactFilename('source-8f813507 (1).md.bak', 'source-8f813507.md'), false);
+    assert.equal(geminiMatchesExactFilename('prefix-source-8f813507 (1).md', 'source-8f813507.md'), false);
+});
+
 test('full-size download button stays inside the verified single-image container', () => {
     const firstButton = makeFullSizeControl({ selectorMatch: true });
     const secondButton = makeFullSizeControl({ selectorMatch: true });

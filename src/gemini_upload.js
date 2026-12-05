@@ -19,6 +19,45 @@ const GEMINI_COMPOSER_INPUT_SELECTORS = [
     '.ql-editor[contenteditable="true"]',
 ];
 
+// Gemini lazily mounts `<simplified-input-menu>` -> `.hidden-uploader` with several
+// long-lived `<input type="file">` nodes the first time the upload menu opens. Those
+// inputs belong to the menu rather than to the composer, so they must never be treated
+// as standalone persistent composer inputs; they are re-validated through Phase 2.
+const GEMINI_MENU_HIDDEN_UPLOADER_SELECTOR = '.hidden-uploader';
+const GEMINI_MENU_POLL_INTERVAL_MS = 100;
+const GEMINI_MENU_POLL_TIMEOUT_MS = 2000;
+
+function isMenuOwnedHiddenUploaderInput(inputEl) {
+    let cur = inputEl;
+    let steps = 0;
+    while (cur && steps < 128) {
+        steps += 1;
+        if (typeof cur.matches === 'function' && cur.matches(GEMINI_MENU_HIDDEN_UPLOADER_SELECTOR)) {
+            return true;
+        }
+        cur = cur.parentNode || cur.host || null;
+    }
+    return false;
+}
+
+function buildHiddenUploaderGuardFn(selector) {
+    const selectorJson = JSON.stringify(selector);
+    return `function isHiddenUploaderInput(node) {
+    let cur = node;
+    let steps = 0;
+    while (cur && steps < 128) {
+        steps += 1;
+        if (typeof cur.matches === 'function' && cur.matches(${selectorJson})) {
+            return true;
+        }
+        cur = cur.parentNode || cur.host || null;
+    }
+    return false;
+}`;
+}
+
+const BROWSER_HIDDEN_UPLOADER_FN = buildHiddenUploaderGuardFn(GEMINI_MENU_HIDDEN_UPLOADER_SELECTOR);
+
 class CdpSession {
     constructor(ws) {
         this.ws = ws;
@@ -355,7 +394,9 @@ async function filterConnectedDocumentInputs(cdp, composerObjectId, candidates) 
             arguments: [{ objectId: inputObjectId }],
             functionDeclaration: `function(inputEl) {
                 ${BROWSER_SHADOW_CONTAINS_FN}
-                return isShadowWithin(this, inputEl);
+                ${BROWSER_HIDDEN_UPLOADER_FN}
+                if (!isShadowWithin(this, inputEl)) return false;
+                return !isHiddenUploaderInput(inputEl);
             }`,
             returnByValue: true,
         });
@@ -477,6 +518,7 @@ async function uploadToGeminiPage(cdp, filePath, uploadKind, options = {}) {
                     return { clicked: true };
                 }`,
                 returnByValue: true,
+                userGesture: true,
             });
             if (!clickTrigger || !clickTrigger.result || !clickTrigger.result.value || clickTrigger.result.value.clicked !== true) {
                 throw new Error('Gemini composer upload trigger not found');
@@ -487,8 +529,11 @@ async function uploadToGeminiPage(cdp, filePath, uploadKind, options = {}) {
                 throw earlyChooserError;
             }
 
-            clickDispatched = true;
-            const step2Res = await cdp.call('Runtime.evaluate', {
+            const menuPollAttempts = Math.max(
+                1,
+                Math.ceil(GEMINI_MENU_POLL_TIMEOUT_MS / GEMINI_MENU_POLL_INTERVAL_MS),
+            );
+            const runStep2 = () => cdp.call('Runtime.evaluate', {
                 expression: `(() => {
                     const isVisible = (el) => {
                         if (!el) return false;
@@ -558,8 +603,29 @@ async function uploadToGeminiPage(cdp, filePath, uploadKind, options = {}) {
                     return { clicked: true };
                 })()`,
                 returnByValue: true,
+                userGesture: true,
             });
-            const step2Val = step2Res && step2Res.result && step2Res.result.value;
+            let step2Val = null;
+            for (let attempt = 1; attempt <= menuPollAttempts; attempt += 1) {
+                if (attempt > 1) {
+                    await new Promise((r) => timerFn(r, GEMINI_MENU_POLL_INTERVAL_MS));
+                }
+                if (earlyChooserError) {
+                    throw earlyChooserError;
+                }
+                // Only accept chooser events while the menu item click is actually dispatched.
+                clickDispatched = true;
+                const step2Res = await runStep2();
+                step2Val = step2Res && step2Res.result && step2Res.result.value;
+                if (step2Val === true || (step2Val && typeof step2Val === 'object' && step2Val.clicked === true)) {
+                    break;
+                }
+                // Only a not-yet-mounted menu is retried; any other reason is fail-closed.
+                if (!step2Val || typeof step2Val !== 'object' || step2Val.reason !== 'opened_menu_not_found') {
+                    break;
+                }
+                clickDispatched = false;
+            }
             const step2Ok = step2Val === true || (step2Val && typeof step2Val === 'object' && step2Val.clicked === true);
             if (!step2Ok) {
                 clickDispatched = false;
@@ -656,6 +722,8 @@ module.exports = {
     GEMINI_COMPOSER_INPUT_SELECTORS,
     parseAttributes,
     inputAcceptsKind,
+    GEMINI_MENU_HIDDEN_UPLOADER_SELECTOR,
+    isMenuOwnedHiddenUploaderInput,
     collectAllComposerFileInputs,
     findScopedFileInputs,
     isWithinContainerShadowPiercing,

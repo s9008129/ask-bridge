@@ -84,10 +84,10 @@ function geminiMatchesExactFilename(candidateText, expectedName) {
 
     const dot = expected.lastIndexOf('.');
     const basePattern = dot > 0
-        ? `${geminiEscapeRegex(expected.slice(0, dot))}(?:\\((?:[1-9][0-9]*|[0-9]{8}-[0-9]{6})\\))?${geminiEscapeRegex(expected.slice(dot))}`
+        ? `${geminiEscapeRegex(expected.slice(0, dot))}(?: *\\((?:[1-9][0-9]*|[0-9]{8}-[0-9]{6})\\))?${geminiEscapeRegex(expected.slice(dot))}`
         : geminiEscapeRegex(expected);
     const stemLineRe = dot > 0
-        ? new RegExp(`^${geminiEscapeRegex(expected.slice(0, dot))}(?:\\((?:[1-9][0-9]*|[0-9]{8}-[0-9]{6})\\))?$`)
+        ? new RegExp(`^${geminiEscapeRegex(expected.slice(0, dot))}(?: *\\((?:[1-9][0-9]*|[0-9]{8}-[0-9]{6})\\))?$`)
         : null;
     const lineRe = new RegExp(`^${basePattern}$`);
     const boundedRe = new RegExp(`(?<![A-Za-z0-9._-])${basePattern}(?![A-Za-z0-9._-])`);
@@ -95,8 +95,9 @@ function geminiMatchesExactFilename(candidateText, expectedName) {
     const lines = text.split(/[\r\n]+/).map((line) => line.trim()).filter(Boolean);
     for (const line of lines) {
         if (lineRe.test(line)) return true;
-        if (stemLineRe && stemLineRe.test(line)) return true;
     }
+    // Bare stems only match when they are the entire candidate text, never across lines.
+    if (stemLineRe && stemLineRe.test(text.trim())) return true;
     return boundedRe.test(text.trim());
 }
 
@@ -129,7 +130,8 @@ function collectGeminiAttachmentLeaves(root, isVisibleFn) {
             if (String(el.tagName || '').toLowerCase() === 'img') return false;
             if (typeof el.matches === 'function') {
                 try {
-                    if (el.matches('button, gem-icon-button, gem-icon, mat-icon, [class*="close-button"], [class*="remove-button"], [class*="attachment-icon"]')) {
+                    // Exact outer composer/preview layout shells; excluded without dropping their descendants.
+                    if (el.matches('button, gem-icon-button, gem-icon, mat-icon, [class*="close-button"], [class*="remove-button"], [class*="attachment-icon"], [class*="action-buttons"], [class*="attachment-action"], .text-input-field, .attachment-preview-wrapper, uploader-file-preview-container')) {
                         return false;
                     }
                     if (el.matches('[class*="attachment-content"]') && !String(el.innerText || el.textContent || '').trim()) {
