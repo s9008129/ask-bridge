@@ -3,10 +3,11 @@ const { readFileSync } = require('node:fs');
 const { test } = require('node:test');
 const { join } = require('node:path');
 const vm = require('node:vm');
+const inspector = require('node:inspector');
 
 const repoRoot = join(__dirname, '..');
 
-const loadGeminiUploadHelpers = () => {
+const loadGeminiUploadHelpers = (processOverrides = {}) => {
   const source = readFileSync(join(repoRoot, 'src', 'gemini_upload.js'), 'utf8');
   const context = {
     console,
@@ -16,11 +17,15 @@ const loadGeminiUploadHelpers = () => {
       argv: ['node', 'token', '/tmp/example.png', 'image'],
       env: { ASK_BRIDGE_UPLOAD_NO_AUTORUN: '1' },
       exit: () => {},
+      ...processOverrides,
     },
     require,
     URL,
     setTimeout,
     clearTimeout,
+    window: {
+      getComputedStyle: (el) => (el && el.__style) || { display: 'block', visibility: 'visible', opacity: '1' },
+    },
     fetch: () => {
       throw new Error('fetch is not available in unit test');
     },
@@ -1001,4 +1006,824 @@ test('V4-R6: a chooser opened during the inter-poll sleep is rejected as prematu
     1,
   );
   assert.equal(harness.cdp.calls.some((c) => c.method === 'DOM.setFileInputFiles'), false);
+});
+
+// R5-U: canonical attachment settle / focus emulation contracts.
+
+const SETTLE_PROBE_MARKER = 'attachment_settle_snapshot_v1';
+const SETTLE_VISIBLE_STYLE = { display: 'block', visibility: 'visible', opacity: '1' };
+
+const matchSettleSelector = (el, part) => {
+  if (!part) return false;
+  if (part === '*') return true;
+  if (part.startsWith('.')) {
+    return String(el.className || '').split(/\s+/).includes(part.slice(1));
+  }
+  const attrMatch = /^\[([^\]=~^$*|]+)\s*([*^$~|]?=)\s*["']?([^"'\]]+)["']?\s*\]$/.exec(part);
+  if (attrMatch) {
+    const [, name, operator, value] = attrMatch;
+    const actual = String(typeof el.getAttribute === 'function' ? (el.getAttribute(name) || '') : '');
+    if (operator === '*=') return actual.includes(value);
+    if (operator === '^=') return actual.startsWith(value);
+    if (operator === '$=') return actual.endsWith(value);
+    if (operator === '~=') return actual.split(/\s+/).includes(value);
+    return actual === value;
+  }
+  return String(el.tagName || '').toUpperCase() === String(part).toUpperCase();
+};
+
+const makeSettleNode = ({
+  tag = 'DIV',
+  classes = [],
+  attrs = {},
+  text = '',
+  children = [],
+  img = null,
+  style = null,
+} = {}) => {
+  const node = {
+    tagName: String(tag).toUpperCase(),
+    className: classes.join(' '),
+    _ownText: String(text || ''),
+    childNodes: [],
+    children,
+    parentElement: null,
+    isConnected: true,
+    __style: style || SETTLE_VISIBLE_STYLE,
+    get innerText() {
+      if (this.__style && this.__style.display === 'none') return '';
+      const childText = (this.children || []).map((child) => String(child.innerText || '')).filter(Boolean).join(' ');
+      return [this._ownText, childText].filter(Boolean).join(' ').trim();
+    },
+    set innerText(value) { this._ownText = String(value || ''); },
+    get textContent() {
+      const childText = (this.children || []).map((child) => String(child.textContent || '')).join('');
+      return `${this._ownText}${childText}`;
+    },
+    set textContent(value) { this._ownText = String(value || ''); },
+    getAttribute(name) {
+      return Object.prototype.hasOwnProperty.call(attrs, name) ? String(attrs[name]) : '';
+    },
+    matches(selectorText) {
+      return String(selectorText || '')
+        .split(',')
+        .some((part) => matchSettleSelector(node, part.trim()));
+    },
+    querySelectorAll(selectorText) {
+      const parts = String(selectorText || '').split(',').map((part) => part.trim()).filter(Boolean);
+      const found = [];
+      const walk = (parent) => {
+        for (const child of parent.children || []) {
+          if (parts.some((part) => matchSettleSelector(child, part))) found.push(child);
+          walk(child);
+        }
+      };
+      walk(node);
+      return found;
+    },
+    contains(other) {
+      let cur = other;
+      while (cur) {
+        if (cur === node) return true;
+        cur = cur.parentElement;
+      }
+      return false;
+    },
+    getBoundingClientRect() {
+      return { width: 112, height: 112 };
+    },
+  };
+  if (img) {
+    node.complete = img.complete === true;
+    node.naturalWidth = Number(img.naturalWidth || 0);
+    node.naturalHeight = Number(img.naturalHeight || 0);
+  }
+  for (const child of children) child.parentElement = node;
+  return node;
+};
+
+const makeSettleImage = (loaded = true) => makeSettleNode({
+  tag: 'IMG',
+  img: {
+    complete: loaded === true,
+    naturalWidth: loaded ? 100 : 0,
+    naturalHeight: loaded ? 100 : 0,
+  },
+});
+
+const makeSettleImageCard = (loaded = true) => {
+  const media = makeSettleNode({
+    tag: 'GEM-MEDIA-ATTACHMENT',
+    classes: ['gem-attachment'],
+    children: [makeSettleImage(loaded)],
+  });
+  const container = makeSettleNode({
+    tag: 'DIV',
+    classes: ['file-preview-container'],
+    children: [media],
+  });
+  return makeSettleNode({
+    tag: 'UPLOADER-FILE-PREVIEW',
+    classes: ['file-preview-chip'],
+    children: [container],
+  });
+};
+
+const makeSettleDocumentCard = (text = 'source.md') => {
+  const textNode = makeSettleNode({
+    tag: 'SPAN',
+    classes: ['gem-attachment-text'],
+    text,
+  });
+  const container = makeSettleNode({
+    tag: 'DIV',
+    classes: ['file-preview-container'],
+    children: [textNode],
+  });
+  return makeSettleNode({
+    tag: 'UPLOADER-FILE-PREVIEW',
+    classes: ['file-preview-chip'],
+    children: [container],
+  });
+};
+
+const makeEmulationHarness = (options = {}) => {
+  const {
+    emulationError = null,
+    disableError = null,
+    snapshots = [
+      { ok: true, detached: false, cardCount: 0, busy: false, allReady: false },
+      { ok: true, detached: false, cardCount: 1, busy: true, allReady: false },
+      { ok: true, detached: false, cardCount: 1, busy: false, allReady: false },
+      { ok: true, detached: false, cardCount: 1, busy: false, allReady: true },
+      { ok: true, detached: false, cardCount: 1, busy: false, allReady: true },
+    ],
+    triggerError = null,
+    inputAccept = '',
+    chooserFrameId = 'main-frame-1',
+  } = options;
+  const probeValue = Object.prototype.hasOwnProperty.call(options, 'probeValue')
+    ? options.probeValue
+    : { available: true, visible: true, focused: true };
+  let snapshotIndex = 0;
+  let emulationEnabled = false;
+  const cdp = makeFakeCdp((method, params = {}) => {
+    if (method === 'Page.enable' || method === 'DOM.enable') return {};
+    if (method === 'Page.getFrameTree') return { frameTree: { frame: { id: 'main-frame-1' } } };
+    if (method === 'Runtime.evaluate') {
+      if (params.returnByValue === false) return { result: { objectId: 'composer-obj-1' } };
+      const expression = String(params.expression || '');
+      if (expression.includes('visibilityState') || expression.includes('hasFocus')) {
+        return { result: { value: probeValue } };
+      }
+      return {};
+    }
+    if (method === 'Emulation.setFocusEmulationEnabled') {
+      if (params.enabled === true) {
+        if (emulationError) throw emulationError;
+        emulationEnabled = true;
+        return {};
+      }
+      if (disableError) throw disableError;
+      emulationEnabled = false;
+      return {};
+    }
+    if (method === 'DOM.describeNode' && params.objectId === 'composer-obj-1') {
+      return { node: { nodeType: 1, nodeName: 'FORM', children: [] } };
+    }
+    if (method === 'DOM.describeNode' && params.backendNodeId === 777) {
+      return {
+        node: {
+          nodeType: 1,
+          nodeName: 'INPUT',
+          attributes: ['type', 'file', 'accept', inputAccept],
+        },
+      };
+    }
+    if (method === 'DOM.resolveNode' && params.backendNodeId === 777) {
+      return { object: { objectId: 'input-obj-777' } };
+    }
+    if (method === 'Runtime.callFunctionOn') {
+      const fn = String(params.functionDeclaration || '');
+      if (fn.includes(SETTLE_PROBE_MARKER)) {
+        const probeRoot = makeSettleNode({
+          tag: 'FORM',
+          children: [makeSettleDocumentCard('source.md')],
+        });
+        let probeValue;
+        try {
+          const probeFn = vm.runInNewContext(`(${fn})`, {
+            window: { getComputedStyle: (el) => (el && el.__style) || SETTLE_VISIBLE_STYLE },
+          });
+          probeValue = probeFn.call(probeRoot);
+        } catch (error) {
+          throw new Error(`serialized settle probe failed: ${error.message}`);
+        }
+        if (!probeValue || probeValue.ok !== true || probeValue.cardCount !== 1 || probeValue.allReady !== true) {
+          throw new Error(`serialized settle probe returned invalid snapshot: ${JSON.stringify(probeValue)}`);
+        }
+        const item = snapshots[Math.min(snapshotIndex, snapshots.length - 1)];
+        snapshotIndex += 1;
+        if (item === 'throw') throw new Error('settle probe failed');
+        return { result: { value: item } };
+      }
+      if (fn.includes('isShadowWithin')) return { result: { value: { ok: true } } };
+      return { result: { value: true } };
+    }
+    if (method === 'Page.setInterceptFileChooserDialog') return {};
+    if (method === 'DOM.setFileInputFiles') return {};
+    throw new Error(`unexpected CDP call ${method}`);
+  });
+  return {
+    cdp,
+    getSnapshotIndex: () => snapshotIndex,
+    isEmulationEnabled: () => emulationEnabled,
+    triggerFn: async ({ cdp: activeCdp }) => {
+      if (triggerError) throw triggerError;
+      activeCdp.emit('Page.fileChooserOpened', {
+        frameId: chooserFrameId,
+        backendNodeId: 777,
+      });
+    },
+  };
+};
+
+const uploadWithEmulationHarness = (helpers, harness, options = {}) => helpers.uploadToGeminiPage(
+  harness.cdp,
+  '/tmp/r5-attachment.png',
+  'image',
+  {
+    triggerFn: harness.triggerFn,
+    previewSettleMs: 1000,
+    previewPollIntervalMs: 100,
+    ...options,
+  },
+);
+
+const callHas = (cdp, method, predicate = () => true) => cdp.calls.some((call) => call.method === method && predicate(call));
+
+const makeSettleCdp = (snapshots) => {
+  const calls = [];
+  let index = 0;
+  return {
+    calls,
+    async call(method, params = {}) {
+      calls.push({ method, params });
+      if (method !== 'Runtime.callFunctionOn') throw new Error(`unexpected ${method}`);
+      const item = snapshots[Math.min(index, snapshots.length - 1)];
+      index += 1;
+      if (item === 'throw') throw new Error('probe failed');
+      return { result: { value: item } };
+    },
+    getIndex: () => index,
+  };
+};
+
+const makeFakeClock = () => {
+  let now = 0;
+  return {
+    nowFn: () => now,
+    timerFn: (resolve, ms) => { now += ms; queueMicrotask(resolve); },
+    getNow: () => now,
+  };
+};
+
+const settleSnapshot = (cardCount, { busy = false, allReady = false } = {}) => ({
+  ok: true,
+  detached: false,
+  cardCount,
+  busy,
+  allReady,
+});
+
+// Direct probe tests: canonical cards and readiness semantics.
+test('S1: canonical attachment cards dedupe nested preview layers', () => {
+  const helpers = loadGeminiUploadHelpers();
+  const media = makeSettleNode({
+    tag: 'GEM-MEDIA-ATTACHMENT',
+    classes: ['gem-attachment'],
+    children: [makeSettleImage(true)],
+  });
+  const container = makeSettleNode({
+    tag: 'DIV',
+    classes: ['file-preview-container'],
+    children: [media],
+  });
+  const preview = makeSettleNode({
+    tag: 'UPLOADER-FILE-PREVIEW',
+    classes: ['file-preview-chip'],
+    children: [container],
+  });
+  const root = makeSettleNode({ tag: 'FORM', children: [preview] });
+  const snapshot = helpers.geminiAttachmentSettleSnapshot.call(root);
+  assert.equal(snapshot.ok, true);
+  assert.equal(snapshot.cardCount, 1);
+  assert.equal(snapshot.busy, false);
+  assert.equal(snapshot.allReady, true);
+});
+
+test('S2: fallback canonical cards use only outermost file-preview-container/gem-media-attachment', () => {
+  const helpers = loadGeminiUploadHelpers();
+  const imageContainer = makeSettleNode({
+    tag: 'DIV',
+    classes: ['file-preview-container'],
+    children: [makeSettleNode({
+      tag: 'GEM-MEDIA-ATTACHMENT',
+      classes: ['gem-attachment'],
+      children: [makeSettleImage(true)],
+    })],
+  });
+  const docContainer = makeSettleNode({
+    tag: 'DIV',
+    classes: ['file-preview-container'],
+    children: [makeSettleNode({
+      tag: 'SPAN',
+      classes: ['gem-attachment-text'],
+      text: 'source.md',
+    })],
+  });
+  const root = makeSettleNode({ tag: 'FORM', children: [imageContainer, docContainer] });
+  const snapshot = helpers.geminiAttachmentSettleSnapshot.call(root);
+  assert.equal(snapshot.cardCount, 2);
+  assert.equal(snapshot.allReady, true);
+});
+
+test('S3: image readiness needs a new loaded attachment image; icon/old image cannot cover it', () => {
+  const helpers = loadGeminiUploadHelpers();
+  const oldCard = makeSettleImageCard(true);
+  const newCard = makeSettleImageCard(false);
+  const root = makeSettleNode({ tag: 'FORM', children: [oldCard, newCard] });
+  const before = helpers.geminiAttachmentSettleSnapshot.call(root);
+  assert.equal(before.cardCount, 2);
+  assert.equal(before.allReady, false);
+
+  const newImg = newCard.querySelectorAll('img')[0];
+  newImg.complete = true;
+  newImg.naturalWidth = 100;
+  newImg.naturalHeight = 100;
+  const after = helpers.geminiAttachmentSettleSnapshot.call(root);
+  assert.equal(after.allReady, true);
+
+  const icon = makeSettleNode({ tag: 'IMG', img: { complete: false, naturalWidth: 0, naturalHeight: 0 } });
+  const iconWrap = makeSettleNode({ tag: 'GEM-ICON', children: [icon] });
+  const docCard = makeSettleNode({
+    tag: 'UPLOADER-FILE-PREVIEW',
+    classes: ['file-preview-chip'],
+    children: [makeSettleNode({
+      tag: 'DIV',
+      classes: ['file-preview-container'],
+      children: [iconWrap, makeSettleNode({ tag: 'SPAN', classes: ['gem-attachment-text'], text: 'source.md' })],
+    })],
+  });
+  const iconRoot = makeSettleNode({ tag: 'FORM', children: [docCard] });
+  const iconSnapshot = helpers.geminiAttachmentSettleSnapshot.call(iconRoot);
+  assert.equal(iconSnapshot.cardCount, 1);
+  assert.equal(iconSnapshot.allReady, true);
+});
+
+test('S4: document readiness requires visible filename text and ignores remove/uploading text', () => {
+  const helpers = loadGeminiUploadHelpers();
+  const emptyCard = makeSettleDocumentCard('');
+  const emptyRoot = makeSettleNode({ tag: 'FORM', children: [emptyCard] });
+  assert.equal(helpers.geminiAttachmentSettleSnapshot.call(emptyRoot).allReady, false);
+
+  const readyRoot = makeSettleNode({ tag: 'FORM', children: [makeSettleDocumentCard('source.md')] });
+  assert.equal(helpers.geminiAttachmentSettleSnapshot.call(readyRoot).allReady, true);
+
+  const uploadingRoot = makeSettleNode({ tag: 'FORM', children: [makeSettleDocumentCard('正在上傳')] });
+  assert.equal(helpers.geminiAttachmentSettleSnapshot.call(uploadingRoot).allReady, false);
+
+  const removeOnly = makeSettleNode({
+    tag: 'UPLOADER-FILE-PREVIEW',
+    classes: ['file-preview-chip'],
+    children: [makeSettleNode({
+      tag: 'DIV',
+      classes: ['file-preview-container'],
+      children: [makeSettleNode({ tag: 'BUTTON', text: '移除' })],
+    })],
+  });
+  const removeRoot = makeSettleNode({ tag: 'FORM', children: [removeOnly] });
+  assert.equal(helpers.geminiAttachmentSettleSnapshot.call(removeRoot).allReady, false);
+
+  // Hidden filename: innerText is empty while textContent still carries the name.
+  const hiddenFilename = makeSettleNode({
+    tag: 'SPAN',
+    classes: ['gem-attachment-text'],
+    text: 'source.md',
+    style: { display: 'none', visibility: 'visible', opacity: '1' },
+  });
+  const hiddenCard = makeSettleNode({
+    tag: 'UPLOADER-FILE-PREVIEW',
+    classes: ['file-preview-chip'],
+    children: [makeSettleNode({
+      tag: 'DIV',
+      classes: ['file-preview-container'],
+      children: [hiddenFilename],
+    })],
+  });
+  const hiddenRoot = makeSettleNode({ tag: 'FORM', children: [hiddenCard] });
+  assert.equal(helpers.geminiAttachmentSettleSnapshot.call(hiddenRoot).allReady, false);
+
+  // A remove button carrying filename-like text must never become content.
+  const filenameButton = makeSettleNode({ tag: 'BUTTON', text: 'source.md' });
+  const buttonCard = makeSettleNode({
+    tag: 'UPLOADER-FILE-PREVIEW',
+    classes: ['file-preview-chip'],
+    children: [makeSettleNode({
+      tag: 'DIV',
+      classes: ['file-preview-container'],
+      children: [filenameButton],
+    })],
+  });
+  const buttonRoot = makeSettleNode({ tag: 'FORM', children: [buttonCard] });
+  assert.equal(helpers.geminiAttachmentSettleSnapshot.call(buttonRoot).allReady, false);
+
+  // A ready card plus a still-empty card is not all-ready.
+  const mixedRoot = makeSettleNode({
+    tag: 'FORM',
+    children: [makeSettleDocumentCard('source.md'), makeSettleDocumentCard('')],
+  });
+  const mixed = helpers.geminiAttachmentSettleSnapshot.call(mixedRoot);
+  assert.equal(mixed.cardCount, 2);
+  assert.equal(mixed.allReady, false);
+
+  // A real visible filename still wins when a remove button is also present.
+  const withRemove = makeSettleNode({
+    tag: 'UPLOADER-FILE-PREVIEW',
+    classes: ['file-preview-chip'],
+    children: [makeSettleNode({
+      tag: 'DIV',
+      classes: ['file-preview-container'],
+      children: [
+        makeSettleNode({ tag: 'SPAN', classes: ['gem-attachment-text'], text: 'source.md' }),
+        makeSettleNode({ tag: 'BUTTON', text: '移除 source.md' }),
+      ],
+    })],
+  });
+  const withRemoveRoot = makeSettleNode({ tag: 'FORM', children: [withRemove] });
+  assert.equal(helpers.geminiAttachmentSettleSnapshot.call(withRemoveRoot).allReady, true);
+});
+
+test('S5: busy indicators and detached roots are reported', () => {
+  const helpers = loadGeminiUploadHelpers();
+  const spinner = makeSettleNode({ tag: 'MAT-PROGRESS-SPINNER' });
+  const root = makeSettleNode({ tag: 'FORM', children: [makeSettleDocumentCard('source.md'), spinner] });
+  assert.equal(helpers.geminiAttachmentSettleSnapshot.call(root).busy, true);
+
+  spinner.__style = { display: 'none', visibility: 'visible', opacity: '1' };
+  assert.equal(helpers.geminiAttachmentSettleSnapshot.call(root).busy, false);
+
+  root.isConnected = false;
+  const detached = helpers.geminiAttachmentSettleSnapshot.call(root);
+  assert.equal(detached.ok, false);
+  assert.equal(detached.detached, true);
+});
+
+test('B1: serialized settle probe executes through real V8 Runtime.callFunctionOn', async () => {
+  const helpers = loadGeminiUploadHelpers();
+  const root = makeSettleNode({
+    tag: 'FORM',
+    children: [makeSettleDocumentCard('source.md')],
+  });
+  const session = new inspector.Session();
+  const previousWindow = globalThis.window;
+  const previousRoot = globalThis.__r5InspectorRoot;
+  session.connect();
+  const post = (method, params) => new Promise((resolve, reject) => {
+    session.post(method, params, (error, result) => {
+      if (error) reject(error);
+      else resolve(result);
+    });
+  });
+  try {
+    globalThis.__r5InspectorRoot = root;
+    globalThis.window = {
+      getComputedStyle: (el) => (el && el.__style) || SETTLE_VISIBLE_STYLE,
+    };
+    const evaluated = await post('Runtime.evaluate', {
+      expression: 'globalThis.__r5InspectorRoot',
+      returnByValue: false,
+    });
+    const objectId = evaluated && evaluated.result && evaluated.result.objectId;
+    assert.ok(objectId, 'inspector root objectId');
+    const called = await post('Runtime.callFunctionOn', {
+      objectId,
+      functionDeclaration: helpers.geminiAttachmentSettleSnapshot.toString(),
+      returnByValue: true,
+    });
+    assert.equal(called.exceptionDetails, undefined);
+    const value = called.result && called.result.value;
+    assert.equal(value.ok, true);
+    assert.equal(value.cardCount, 1);
+    assert.equal(value.allReady, true);
+
+    // Regression control: the former immediate-execution form must be rejected.
+    const buggy = await post('Runtime.callFunctionOn', {
+      objectId,
+      functionDeclaration: `(${helpers.geminiAttachmentSettleSnapshot.toString()}).call(this)`,
+      returnByValue: true,
+    });
+    assert.ok(buggy.exceptionDetails, 'old .call(this) form must fail on a real objectId');
+  } finally {
+    if (previousWindow === undefined) delete globalThis.window;
+    else globalThis.window = previousWindow;
+    if (previousRoot === undefined) delete globalThis.__r5InspectorRoot;
+    else globalThis.__r5InspectorRoot = previousRoot;
+    session.disconnect();
+  }
+});
+
+// Direct bounded-settle tests with a controlled clock.
+test('S6: settle needs two consecutive ready samples; busy/empty previews cannot return early', async () => {
+  const helpers = loadGeminiUploadHelpers();
+  const clock = makeFakeClock();
+  const cdp = makeSettleCdp([
+    settleSnapshot(1, { busy: true }),
+    settleSnapshot(1),
+    settleSnapshot(1, { allReady: true }),
+    settleSnapshot(1, { allReady: true }),
+  ]);
+  const settled = await helpers.waitForAttachmentSettled(cdp, 'obj', 0, {
+    timerFn: clock.timerFn,
+    nowFn: clock.nowFn,
+    pollMs: 100,
+    previewSettleMs: 1000,
+  });
+  assert.equal(settled, true);
+  assert.equal(cdp.getIndex(), 4);
+  assert.equal(clock.getNow(), 300);
+});
+
+test('S7: old ready card plus new empty card cannot pass until every visible card is ready', async () => {
+  const helpers = loadGeminiUploadHelpers();
+  const clock = makeFakeClock();
+  const cdp = makeSettleCdp([
+    settleSnapshot(2),
+    settleSnapshot(2),
+    settleSnapshot(2, { allReady: true }),
+    settleSnapshot(2, { allReady: true }),
+  ]);
+  const settled = await helpers.waitForAttachmentSettled(cdp, 'obj', 1, {
+    timerFn: clock.timerFn,
+    nowFn: clock.nowFn,
+    pollMs: 100,
+    previewSettleMs: 1000,
+  });
+  assert.equal(settled, true);
+  assert.equal(cdp.getIndex(), 4);
+});
+
+test('S8: busy/detached/probe failure resets the two-sample streak', async () => {
+  const helpers = loadGeminiUploadHelpers();
+  for (const interruption of [{ ok: false, detached: true }, settleSnapshot(1, { busy: true }), 'throw']) {
+    const clock = makeFakeClock();
+    const cdp = makeSettleCdp([
+      settleSnapshot(1, { allReady: true }),
+      interruption,
+      settleSnapshot(1, { allReady: true }),
+      settleSnapshot(1, { allReady: true }),
+    ]);
+    const settled = await helpers.waitForAttachmentSettled(cdp, 'obj', 0, {
+      timerFn: clock.timerFn,
+      nowFn: clock.nowFn,
+      pollMs: 100,
+      previewSettleMs: 1000,
+    });
+    assert.equal(settled, true);
+    assert.equal(cdp.getIndex(), 4, JSON.stringify(interruption));
+  }
+});
+
+test('S9: remaining deadline clamps settle and timeout emits bounded stderr', async () => {
+  const warnings = [];
+  const helpers = loadGeminiUploadHelpers({
+    stderr: { write: (chunk) => { warnings.push(String(chunk)); return true; } },
+  });
+  const clock = makeFakeClock();
+  const cdp = makeSettleCdp([settleSnapshot(1, { busy: true })]);
+  const settled = await helpers.waitForAttachmentSettled(cdp, 'obj', 0, {
+    timerFn: clock.timerFn,
+    nowFn: clock.nowFn,
+    pollMs: 100,
+    previewSettleMs: 8000,
+    deadlineMs: 1200,
+  });
+  assert.equal(settled, false);
+  assert.equal(clock.getNow(), 200);
+  assert.equal(cdp.getIndex(), 2);
+  assert.equal(warnings.length, 1);
+  assert.ok(warnings[0].includes('settle timed out'));
+  assert.ok(warnings[0].length <= 200);
+  assert.equal(warnings[0].includes('/tmp/r5-attachment.png'), false);
+});
+
+test('S10: zero remaining deadline skips settle and still warns without throwing', async () => {
+  const warnings = [];
+  const helpers = loadGeminiUploadHelpers({
+    stderr: { write: (chunk) => { warnings.push(String(chunk)); return true; } },
+  });
+  const clock = makeFakeClock();
+  const cdp = makeSettleCdp([settleSnapshot(1, { allReady: true })]);
+  const settled = await helpers.waitForAttachmentSettled(cdp, 'obj', 0, {
+    timerFn: clock.timerFn,
+    nowFn: clock.nowFn,
+    pollMs: 100,
+    previewSettleMs: 8000,
+    deadlineMs: 500,
+  });
+  assert.equal(settled, false);
+  assert.equal(cdp.getIndex(), 0);
+  assert.equal(warnings.length, 1);
+  assert.ok(warnings[0].includes('settle timed out'));
+});
+
+test('S11: a probe that crosses the settle deadline cannot return settled', async () => {
+  const warnings = [];
+  const helpers = loadGeminiUploadHelpers({
+    stderr: { write: (chunk) => { warnings.push(String(chunk)); return true; } },
+  });
+  let now = 0;
+  let calls = 0;
+  const cdp = {
+    async call(method) {
+      assert.equal(method, 'Runtime.callFunctionOn');
+      calls += 1;
+      if (calls === 1) {
+        now += 50;
+        return { result: { value: settleSnapshot(1, { allReady: true }) } };
+      }
+      now += 250;
+      return { result: { value: settleSnapshot(1, { allReady: true }) } };
+    },
+  };
+  const settled = await helpers.waitForAttachmentSettled(cdp, 'obj', 0, {
+    timerFn: (resolve, ms) => { now += ms; queueMicrotask(resolve); },
+    nowFn: () => now,
+    pollMs: 100,
+    previewSettleMs: 200,
+  });
+  assert.equal(settled, false);
+  assert.equal(calls, 2);
+  assert.equal(now, 400);
+  assert.equal(warnings.length, 1);
+  assert.ok(warnings[0].includes('settle timed out'));
+  assert.ok(warnings[0].length <= 200);
+});
+
+// Integration tests through the real uploadToGeminiPage state machine.
+test('U1: foreground page settles but never enables focus emulation', async () => {
+  const helpers = loadGeminiUploadHelpers();
+  const harness = makeEmulationHarness({ probeValue: { available: true, visible: true, focused: true } });
+  const started = Date.now();
+  const result = await uploadWithEmulationHarness(helpers, harness);
+  assert.equal(result.mechanism, 'dynamic_file_chooser');
+  assert.equal(result.status, 'uploaded:cdp-chooser');
+  assert.equal(callHas(harness.cdp, 'Emulation.setFocusEmulationEnabled'), false);
+  assert.equal(harness.getSnapshotIndex(), 5);
+  assert.ok(Date.now() - started >= 250);
+});
+
+test('U2: background page enables emulation, waits for settle, and disables it in finally', async () => {
+  const helpers = loadGeminiUploadHelpers();
+  const harness = makeEmulationHarness({ probeValue: { available: true, visible: false, focused: false } });
+  const result = await uploadWithEmulationHarness(helpers, harness);
+  assert.equal(result.status, 'uploaded:cdp-chooser');
+  assert.equal(harness.cdp.calls.filter((call) => call.method === 'Emulation.setFocusEmulationEnabled' && call.params.enabled === true).length, 1);
+  assert.equal(harness.cdp.calls.filter((call) => call.method === 'Emulation.setFocusEmulationEnabled' && call.params.enabled === false).length, 1);
+  const enableIndex = harness.cdp.calls.findIndex((call) => call.method === 'Emulation.setFocusEmulationEnabled' && call.params.enabled === true);
+  const setIndex = harness.cdp.calls.findIndex((call) => call.method === 'DOM.setFileInputFiles');
+  assert.ok(enableIndex >= 0 && setIndex > enableIndex);
+  assert.equal(harness.getSnapshotIndex(), 5);
+  assert.equal(harness.isEmulationEnabled(), false);
+});
+
+test('U3: background failure still cleans emulation, intercept, and window globals', async () => {
+  const helpers = loadGeminiUploadHelpers();
+  const harness = makeEmulationHarness({
+    probeValue: { available: true, visible: false, focused: true },
+    triggerError: new Error('trigger failed for U3'),
+  });
+  await assert.rejects(uploadWithEmulationHarness(helpers, harness), /trigger failed for U3/);
+  assert.equal(callHas(harness.cdp, 'DOM.setFileInputFiles'), false);
+  assert.equal(harness.cdp.calls.filter((call) => call.method === 'Emulation.setFocusEmulationEnabled' && call.params.enabled === true).length, 1);
+  assert.equal(harness.cdp.calls.filter((call) => call.method === 'Emulation.setFocusEmulationEnabled' && call.params.enabled === false).length, 1);
+  assert.equal(callHas(harness.cdp, 'Page.setInterceptFileChooserDialog', (call) => call.params.enabled === false), true);
+  assert.equal(callHas(harness.cdp, 'Runtime.evaluate', (call) => String(call.params.expression || '').includes('delete window.__ask_bridge_upload_token')), true);
+});
+
+test('U4: background emulation enable failure skips settle and warns once', async () => {
+  const warnings = [];
+  const helpers = loadGeminiUploadHelpers({
+    stderr: { write: (chunk) => { warnings.push(String(chunk)); return true; } },
+  });
+  const harness = makeEmulationHarness({
+    probeValue: { available: true, visible: false, focused: false },
+    emulationError: new Error('x'.repeat(520)),
+  });
+  const result = await uploadWithEmulationHarness(helpers, harness);
+  assert.equal(result.status, 'uploaded:cdp-chooser');
+  assert.equal(harness.getSnapshotIndex(), 0);
+  assert.equal(harness.cdp.calls.filter((call) => call.method === 'Emulation.setFocusEmulationEnabled' && call.params.enabled === false).length, 0);
+  assert.equal(warnings.length, 1);
+  assert.ok(warnings[0].includes('Gemini focus emulation unavailable'));
+  assert.ok(warnings[0].includes('x'.repeat(200)));
+  assert.equal(warnings[0].includes('x'.repeat(201)), false);
+  assert.ok(warnings[0].length <= 240);
+});
+
+test('U5: fake DOM/unknown probe skips emulation and settle without hanging', async () => {
+  const helpers = loadGeminiUploadHelpers();
+  for (const probeValue of [{ ok: true }, undefined, true, null]) {
+    const harness = makeEmulationHarness({ probeValue, snapshots: [] });
+    const started = Date.now();
+    const result = await uploadWithEmulationHarness(helpers, harness, { previewSettleMs: 8000 });
+    assert.equal(result.status, 'uploaded:cdp-chooser');
+    assert.equal(callHas(harness.cdp, 'Emulation.setFocusEmulationEnabled'), false);
+    assert.equal(harness.getSnapshotIndex(), 0, JSON.stringify(probeValue));
+    assert.ok(Date.now() - started < 1500, JSON.stringify(probeValue));
+  }
+});
+
+test('U6: upload waits through busy/empty snapshots before returning', async () => {
+  const helpers = loadGeminiUploadHelpers();
+  const harness = makeEmulationHarness({ probeValue: { available: true, visible: false, focused: false } });
+  const started = Date.now();
+  const result = await uploadWithEmulationHarness(helpers, harness);
+  assert.equal(result.status, 'uploaded:cdp-chooser');
+  assert.equal(harness.getSnapshotIndex(), 5);
+  assert.ok(Date.now() - started >= 250);
+});
+
+test('U7: settle timeout still returns uploaded status, warns, and does not throw', async () => {
+  const warnings = [];
+  const helpers = loadGeminiUploadHelpers({
+    stderr: { write: (chunk) => { warnings.push(String(chunk)); return true; } },
+  });
+  const harness = makeEmulationHarness({
+    probeValue: { available: true, visible: false, focused: false },
+    snapshots: [
+      settleSnapshot(0),
+      settleSnapshot(1, { busy: true }),
+      settleSnapshot(1, { busy: true }),
+      settleSnapshot(1, { busy: true }),
+    ],
+  });
+  const started = Date.now();
+  const result = await uploadWithEmulationHarness(helpers, harness, { previewSettleMs: 250, previewPollIntervalMs: 100 });
+  assert.equal(result.status, 'uploaded:cdp-chooser');
+  assert.ok(harness.getSnapshotIndex() >= 3);
+  assert.ok(Date.now() - started >= 200);
+  assert.ok(warnings.some((line) => line.includes('settle timed out')));
+  assert.equal(warnings.join('').includes('/tmp/r5-attachment.png'), false);
+});
+
+test('U8: foreground settles without emulation; enable-failure background does not settle', async () => {
+  const helpers = loadGeminiUploadHelpers();
+  const foreground = makeEmulationHarness({ probeValue: { available: true, visible: true, focused: true } });
+  await uploadWithEmulationHarness(helpers, foreground);
+  assert.equal(callHas(foreground.cdp, 'Emulation.setFocusEmulationEnabled'), false);
+  assert.equal(foreground.getSnapshotIndex(), 5);
+
+  const enableFailed = makeEmulationHarness({
+    probeValue: { available: true, visible: false, focused: false },
+    emulationError: new Error('disabled for U8'),
+  });
+  await uploadWithEmulationHarness(helpers, enableFailed);
+  assert.equal(enableFailed.getSnapshotIndex(), 0);
+});
+
+test('U9: upload source has no synthetic nudge or foreground-stealing calls', () => {
+  const source = readFileSync(join(repoRoot, 'src', 'gemini_upload.js'), 'utf8');
+  assert.equal(source.includes('FocusEvent'), false);
+  assert.equal(source.includes('MouseEvent'), false);
+  assert.equal(source.includes('xapfileselectortrigger'), false);
+  assert.equal(source.includes('bringToFront'), false);
+  assert.equal(source.includes('activateTarget'), false);
+});
+
+test('U10: success/failure cleanup always disables intercept and deletes globals; disable failure is swallowed', async () => {
+  const helpers = loadGeminiUploadHelpers();
+  const success = makeEmulationHarness({ probeValue: { available: true, visible: false, focused: false } });
+  await uploadWithEmulationHarness(helpers, success);
+  assert.equal(callHas(success.cdp, 'Page.setInterceptFileChooserDialog', (call) => call.params.enabled === false), true);
+  assert.equal(callHas(success.cdp, 'Runtime.evaluate', (call) => String(call.params.expression || '').includes('delete window.__ask_bridge_upload_token')), true);
+  assert.equal(success.cdp.calls.filter((call) => call.method === 'Emulation.setFocusEmulationEnabled' && call.params.enabled === false).length, 1);
+
+  const disableFailed = makeEmulationHarness({
+    probeValue: { available: true, visible: false, focused: false },
+    disableError: new Error('disable failed for U10'),
+  });
+  const result = await uploadWithEmulationHarness(helpers, disableFailed);
+  assert.equal(result.status, 'uploaded:cdp-chooser');
+  assert.equal(callHas(disableFailed.cdp, 'Runtime.evaluate', (call) => String(call.params.expression || '').includes('delete window.__ask_bridge_upload_token')), true);
+
+  const failedUpload = makeEmulationHarness({
+    probeValue: { available: true, visible: false, focused: false },
+    triggerError: new Error('cleanup failure for U10'),
+  });
+  await assert.rejects(uploadWithEmulationHarness(helpers, failedUpload), /cleanup failure for U10/);
+  assert.equal(failedUpload.cdp.calls.filter((call) => call.method === 'Emulation.setFocusEmulationEnabled' && call.params.enabled === true).length, 1);
+  assert.equal(failedUpload.cdp.calls.filter((call) => call.method === 'Emulation.setFocusEmulationEnabled' && call.params.enabled === false).length, 1);
+  assert.equal(callHas(failedUpload.cdp, 'Page.setInterceptFileChooserDialog', (call) => call.params.enabled === false), true);
+  assert.equal(callHas(failedUpload.cdp, 'Runtime.evaluate', (call) => String(call.params.expression || '').includes('delete window.__ask_bridge_upload_token')), true);
 });

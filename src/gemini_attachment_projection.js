@@ -122,6 +122,42 @@ function collectGeminiCandidateTexts(el) {
     return texts;
 }
 
+const GEMINI_ATTACHMENT_CARD_BOUNDARY_SELECTOR = [
+    '.file-preview-container',
+    'uploader-file-preview',
+    '.file-preview-chip',
+    '[class*="attachment-preview-wrapper"]',
+    '[data-testid*="attachment"]',
+].join(',');
+
+function collectGeminiAncestorDescribedByTexts(el, root = null, maxDepth = 10) {
+    const texts = [];
+    let cur = el;
+    for (let depth = 0; cur && depth < maxDepth; depth += 1) {
+        if (root && cur === root) break;
+        let raw = '';
+        try {
+            raw = typeof cur.getAttribute === 'function' ? String(cur.getAttribute('aria-describedby') || '') : '';
+        } catch (_) {}
+        if (raw) {
+            const doc = cur.ownerDocument || null;
+            for (const id of raw.trim().split(/\s+/).filter(Boolean)) {
+                const ref = doc && typeof doc.getElementById === 'function' ? doc.getElementById(id) : null;
+                if (!ref) continue;
+                const text = String(ref.innerText || ref.textContent || '').trim();
+                if (text && !/[\r\n]/.test(text)) texts.push(text);
+            }
+        }
+        if (typeof cur.matches === 'function') {
+            try {
+                if (cur.matches(GEMINI_ATTACHMENT_CARD_BOUNDARY_SELECTOR)) break;
+            } catch (_) {}
+        }
+        cur = cur.parentElement || null;
+    }
+    return texts;
+}
+
 function collectGeminiAttachmentLeaves(root, isVisibleFn) {
     if (!root || typeof root.querySelectorAll !== 'function') return [];
     const allTiles = Array.from(root.querySelectorAll(GEMINI_ATTACHMENT_DOC_SELECTOR))
@@ -245,7 +281,13 @@ function projectGeminiAttachments(root, expectedDocNames, baseline = {}, isVisib
     for (const leaf of leaves) {
         const texts = collectGeminiCandidateTexts(leaf);
         const combinedText = texts.join('\n');
-        const matches = uniqueExpectedNames.filter((name) => texts.some((t) => geminiMatchesExactFilename(t, name)));
+        // The visible 112x112 card middle-truncates long names; the complete name lives in
+        // aria-describedby on an ancestor card container. Only accept descriptions that
+        // exactly match an expected document name, and keep them out of combinedText so an
+        // image card with a describedby filename is still classified as image-only.
+        const describedTexts = collectGeminiAncestorDescribedByTexts(leaf, root);
+        const matches = uniqueExpectedNames.filter((name) => texts.some((t) => geminiMatchesExactFilename(t, name))
+            || describedTexts.some((t) => geminiMatchesExactFilename(t, name)));
         const hasOnlyImageChild = Boolean(typeof leaf.querySelector === 'function' && leaf.querySelector('img'))
             && matches.length === 0
             && !/\.([a-z0-9]{1,8})(?![A-Za-z0-9._-])/i.test(combinedText);
@@ -366,6 +408,7 @@ if (typeof module !== 'undefined' && module && module.exports) {
         resolveGeminiComposerRoot,
         geminiMatchesExactFilename,
         collectGeminiAttachmentLeaves,
+        collectGeminiAncestorDescribedByTexts,
         projectGeminiAttachments,
         geminiPreClickVerify,
     };

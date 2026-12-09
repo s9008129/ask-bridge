@@ -407,18 +407,279 @@ async function filterConnectedDocumentInputs(cdp, composerObjectId, candidates) 
     return accepted;
 }
 
+async function probeGeminiFocusState(cdp) {
+    try {
+        const res = await cdp.call('Runtime.evaluate', {
+            expression: `(() => {
+                try {
+                    if (typeof document.visibilityState !== 'string' || typeof document.hasFocus !== 'function') {
+                        return { available: false, visible: false, focused: false };
+                    }
+                    return {
+                        available: true,
+                        visible: document.visibilityState === 'visible',
+                        focused: document.hasFocus() === true,
+                    };
+                } catch (_) {
+                    return { available: false, visible: false, focused: false };
+                }
+            })()`,
+            returnByValue: true,
+        });
+        const value = res && res.result && res.result.value;
+        if (!value || typeof value !== 'object') {
+            return { available: false, visible: false, focused: false };
+        }
+        return {
+            available: value.available === true,
+            visible: value.visible === true,
+            focused: value.focused === true,
+        };
+    } catch (_) {
+        return { available: false, visible: false, focused: false };
+    }
+}
+
+function geminiAttachmentSettleSnapshot() {
+    const isVisible = (el) => {
+        if (!el) return false;
+        const style = window.getComputedStyle(el);
+        const rect = el.getBoundingClientRect();
+        return style.display !== 'none'
+            && style.visibility !== 'hidden'
+            && style.opacity !== '0'
+            && rect.width > 0
+            && rect.height > 0;
+    };
+    if (!this || this.isConnected === false) {
+        return { ok: false, detached: true, version: 'attachment_settle_snapshot_v1', cardCount: 0, busy: false, allReady: false };
+    }
+    const allCards = Array.from(this.querySelectorAll('uploader-file-preview, .file-preview-container, gem-media-attachment'))
+        .filter(isVisible);
+    const outerPreviews = allCards.filter((el) => String(el.tagName || '').toUpperCase() === 'UPLOADER-FILE-PREVIEW');
+    let cards;
+    if (outerPreviews.length > 0) {
+        cards = outerPreviews.filter((el) => !outerPreviews.some((other) => other !== el
+            && typeof other.contains === 'function'
+            && other.contains(el)));
+    } else {
+        cards = allCards.filter((el) => !allCards.some((other) => other !== el
+            && typeof other.contains === 'function'
+            && other.contains(el)));
+    }
+    cards = Array.from(new Set(cards));
+    const busy = Array.from(this.querySelectorAll('mat-progress-spinner, [role="progressbar"], [aria-busy="true"], mat-progress-bar'))
+        .some(isVisible);
+    const isIconImage = (img, card) => {
+        let cur = img;
+        while (cur && cur !== card) {
+            const tag = String(cur.tagName || '').toLowerCase();
+            if (tag === 'gem-icon' || tag === 'mat-icon') return true;
+            if (typeof cur.matches === 'function') {
+                try {
+                    if (cur.matches('.gem-attachment-icon, [class*="attachment-icon"], [class*="file-icon"], [class*="type-icon"], [class*="mime-icon"]')) {
+                        return true;
+                    }
+                } catch (_) {}
+            }
+            cur = cur.parentElement || null;
+        }
+        return false;
+    };
+    const isAvatarImage = (img, card) => {
+        let cur = img;
+        while (cur && cur !== card) {
+            if (typeof cur.matches === 'function') {
+                try {
+                    if (cur.matches('[data-testid*="avatar"], [data-test-id*="avatar"], [class*="avatar"], [class*="profile-pic"], [aria-label*="Google Account"], [aria-label*="Google 帳戶"]')) {
+                        return true;
+                    }
+                } catch (_) {}
+            }
+            cur = cur.parentElement || null;
+        }
+        return false;
+    };
+    const cardStates = cards.map((card) => {
+        const imgs = Array.from(card.querySelectorAll('img'))
+            .filter(isVisible)
+            .filter((img) => !isIconImage(img, card) && !isAvatarImage(img, card));
+        if (imgs.length > 0) {
+            return {
+                type: 'image',
+                ready: imgs.some((img) => img.complete === true
+                    && Number(img.naturalWidth) > 0
+                    && Number(img.naturalHeight) > 0),
+            };
+        }
+        const isActionChrome = (el, boundary) => {
+            let cur = el;
+            while (cur && cur !== boundary) {
+                const tag = String(cur.tagName || '').toUpperCase();
+                if (tag === 'BUTTON' || tag === 'GEM-ICON-BUTTON' || tag === 'GEM-ICON' || tag === 'MAT-ICON') {
+                    return true;
+                }
+                if (typeof cur.matches === 'function') {
+                    try {
+                        if (cur.matches('[role="button"], [class*="close-button"], [class*="remove-button"], [class*="action-buttons"]')) {
+                            return true;
+                        }
+                    } catch (_) {}
+                }
+                cur = cur.parentElement || null;
+            }
+            return false;
+        };
+        const loadingTextRe = /正在上傳|上傳中|uploading|upload in progress/i;
+        const explicitFilename = Array.from(card.querySelectorAll('.gem-attachment-text, [data-testid*="filename"], [class*="filename"], [class*="file-name"]'))
+            .filter(isVisible)
+            .filter((el) => !isActionChrome(el, card))
+            .map((el) => String(el.innerText || '').trim())
+            .find((text) => Boolean(text) && !loadingTextRe.test(text));
+        const collectVisibleText = (node) => {
+            if (!node || !isVisible(node)) return '';
+            if (node !== card && isActionChrome(node, card)) return '';
+            const parts = [];
+            for (const child of node.childNodes || []) {
+                if (child && child.nodeType === 3) parts.push(String(child.textContent || ''));
+            }
+            if (Object.prototype.hasOwnProperty.call(node, '_ownText')) {
+                parts.push(String(node._ownText || ''));
+            }
+            for (const child of node.children || []) {
+                parts.push(collectVisibleText(child));
+            }
+            return parts.filter(Boolean).join(' ').trim();
+        };
+        const text = explicitFilename || collectVisibleText(card);
+        return {
+            type: 'document',
+            ready: Boolean(text) && !loadingTextRe.test(text),
+        };
+    });
+    return {
+        ok: true,
+        detached: false,
+        version: 'attachment_settle_snapshot_v1',
+        cardCount: cards.length,
+        busy,
+        allReady: cards.length > 0 && cardStates.every((card) => card.ready === true),
+        cardStates,
+    };
+}
+
+function writeSettleTimeoutWarning() {
+    try {
+        if (typeof process !== 'undefined' && process.stderr && typeof process.stderr.write === 'function') {
+            process.stderr.write('Gemini attachment settle timed out (bounded); verification remains fail-closed\n');
+        }
+    } catch (_) {}
+}
+
+async function readAttachmentSettleSnapshot(cdp, composerObjectId) {
+    const res = await cdp.call('Runtime.callFunctionOn', {
+        objectId: composerObjectId,
+        functionDeclaration: geminiAttachmentSettleSnapshot.toString(),
+        returnByValue: true,
+    });
+    const value = res && res.result && res.result.value;
+    if (!value || typeof value !== 'object' || value.ok !== true || value.detached === true) {
+        return null;
+    }
+    return {
+        cardCount: Number(value.cardCount || 0),
+        busy: value.busy === true,
+        allReady: value.allReady === true,
+    };
+}
+
+async function waitForAttachmentSettled(cdp, composerObjectId, baselineCardCount, options = {}) {
+    const timerFn = options.timerFn || setTimeout;
+    const nowFn = typeof options.nowFn === 'function' ? options.nowFn : Date.now;
+    const pollMs = Number.isFinite(options.pollMs) ? Math.max(1, options.pollMs) : 100;
+    const previewSettleMs = Number.isFinite(options.previewSettleMs) ? Math.max(0, options.previewSettleMs) : 8000;
+    const deadlineMs = Number.isFinite(options.deadlineMs) ? options.deadlineMs : null;
+    const remainingForSettle = deadlineMs === null
+        ? previewSettleMs
+        : Math.max(0, deadlineMs - nowFn() - 1000);
+    const settleBudget = Math.min(previewSettleMs, remainingForSettle);
+    if (!Number.isFinite(settleBudget) || settleBudget <= 0) {
+        writeSettleTimeoutWarning();
+        return false;
+    }
+    const settleDeadline = nowFn() + settleBudget;
+    let consecutive = 0;
+    while (nowFn() < settleDeadline) {
+        let snapshot = null;
+        try {
+            snapshot = await readAttachmentSettleSnapshot(cdp, composerObjectId);
+        } catch (_) {
+            snapshot = null;
+        }
+        // A slow probe may itself cross the deadline; never accept a sample after that.
+        if (nowFn() > settleDeadline) {
+            writeSettleTimeoutWarning();
+            return false;
+        }
+        const satisfied = Boolean(snapshot)
+            && snapshot.cardCount > baselineCardCount
+            && snapshot.busy !== true
+            && snapshot.allReady === true;
+        consecutive = satisfied ? consecutive + 1 : 0;
+        if (consecutive >= 2) return true;
+        const remaining = settleDeadline - nowFn();
+        if (remaining <= 0) break;
+        await new Promise((resolve) => timerFn(resolve, Math.min(pollMs, remaining)));
+    }
+    writeSettleTimeoutWarning();
+    return false;
+}
+
 async function uploadToGeminiPage(cdp, filePath, uploadKind, options = {}) {
     const token = options.token || '';
     const timerFn = options.setTimeoutFn || setTimeout;
     const clearTimerFn = options.clearTimeoutFn || clearTimeout;
     const chooserWaitMs = Number.isFinite(options.chooserWaitMs) ? options.chooserWaitMs : GEMINI_CHOOSER_WAIT_MS;
+    const previewSettleMs = Number.isFinite(options.previewSettleMs) ? Math.max(0, options.previewSettleMs) : 8000;
+    const previewPollMs = Number.isFinite(options.previewPollIntervalMs) ? Math.max(1, options.previewPollIntervalMs) : 100;
+    const deadlineMs = Number.isFinite(options.deadlineMs) ? options.deadlineMs : null;
 
     let unsubscribeChooser = () => {};
     let earlyChooserError = null;
+    let focusEmulationEnabled = false;
+    let settleEnabled = false;
+    let baselineCardCount = 0;
     try {
         await cdp.call('Page.enable');
         await cdp.call('DOM.enable');
+        const focusState = await probeGeminiFocusState(cdp);
+        const realFocusState = focusState.available === true;
+        const needsFocusEmulation = realFocusState && (!focusState.visible || !focusState.focused);
+        if (needsFocusEmulation) {
+            try {
+                await cdp.call('Emulation.setFocusEmulationEnabled', { enabled: true });
+                focusEmulationEnabled = true;
+            } catch (error) {
+                try {
+                    const reason = error && error.message ? String(error.message).slice(0, 200) : 'unknown error';
+                    if (typeof process !== 'undefined' && process.stderr && typeof process.stderr.write === 'function') {
+                        process.stderr.write(`Gemini focus emulation unavailable: ${reason}\n`);
+                    }
+                } catch (_) {}
+            }
+        }
+        settleEnabled = realFocusState
+            && (!needsFocusEmulation || focusEmulationEnabled)
+            && previewSettleMs > 0;
         const { objectId: composerObjectId, mainFrameId } = await verifyAndResolveComposerContext(cdp, token);
+        if (settleEnabled) {
+            const baseline = await readAttachmentSettleSnapshot(cdp, composerObjectId).catch(() => null);
+            if (baseline) {
+                baselineCardCount = baseline.cardCount;
+            } else {
+                settleEnabled = false;
+            }
+        }
 
         let clickDispatched = false;
         let resolveChooser;
@@ -474,6 +735,14 @@ async function uploadToGeminiPage(cdp, filePath, uploadKind, options = {}) {
                 files: [filePath],
                 backendNodeId: matching[0].backendNodeId,
             });
+            if (settleEnabled) {
+                await waitForAttachmentSettled(cdp, composerObjectId, baselineCardCount, {
+                    timerFn,
+                    pollMs: previewPollMs,
+                    previewSettleMs,
+                    deadlineMs,
+                }).catch(() => false);
+            }
             return { mechanism: 'persistent_input', status: 'uploaded:scoped-dom-input' };
         }
 
@@ -642,9 +911,20 @@ async function uploadToGeminiPage(cdp, filePath, uploadKind, options = {}) {
             files: [filePath],
             backendNodeId: chooserEvent.backendNodeId,
         });
+        if (settleEnabled) {
+            await waitForAttachmentSettled(cdp, composerObjectId, baselineCardCount, {
+                timerFn,
+                pollMs: previewPollMs,
+                previewSettleMs,
+                deadlineMs,
+            }).catch(() => false);
+        }
         return { mechanism: 'dynamic_file_chooser', status: 'uploaded:cdp-chooser' };
     } finally {
         unsubscribeChooser();
+        if (focusEmulationEnabled) {
+            try { await cdp.call('Emulation.setFocusEmulationEnabled', { enabled: false }); } catch (_) {}
+        }
         try { await cdp.call('Page.setInterceptFileChooserDialog', { enabled: false }); } catch (_) {}
         try {
             await cdp.call('Runtime.evaluate', {
@@ -669,6 +949,7 @@ async function run(deps = {}) {
         throw new Error('Invalid Gemini upload arguments');
     }
 
+    const deadlineAt = Date.now() + timeoutMs;
     let deadlineTimer = null;
     const deadlinePromise = new Promise((_, reject) => {
         deadlineTimer = timerFn(() => reject(new Error('Gemini upload timed out')), timeoutMs);
@@ -703,6 +984,7 @@ async function run(deps = {}) {
             const res = await uploadToGeminiPage(matched[0].cdp, filePath, uploadKind, {
                 ...deps,
                 token,
+                deadlineMs: deadlineAt,
             });
             return res.status;
         } finally {
@@ -733,6 +1015,8 @@ module.exports = {
     waitForChooserOrTimeout,
     isGeminiPageTarget,
     selectUniqueMatchedTarget,
+    geminiAttachmentSettleSnapshot,
+    waitForAttachmentSettled,
     uploadToGeminiPage,
     run,
 };

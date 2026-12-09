@@ -31,6 +31,7 @@ const {
 
 const {
     geminiMatchesExactFilename,
+    collectGeminiAncestorDescribedByTexts,
     projectGeminiAttachments,
     geminiPreClickVerify,
 } = require('../src/gemini_attachment_projection.js');
@@ -1699,4 +1700,298 @@ test('full-size download button stays inside the verified single-image container
         findGeminiFullSizeDownloadButton(userQueryOnly, FULL_SIZE_CANDIDATE, 256).reason,
         'button_not_found'
     );
+});
+
+// R4-P: ancestor aria-describedby full filename projection contracts.
+function setGeminiOwnerDocument(el, doc) {
+    el.ownerDocument = doc;
+    for (const child of el.children || []) setGeminiOwnerDocument(child, doc);
+}
+
+function makeGeminiDescribedByDoc(entries = {}) {
+    const refs = new Map();
+    for (const [id, text] of Object.entries(entries)) {
+        refs.set(id, createGeminiDomElement({ tag: 'SPAN', text }));
+    }
+    return {
+        refs,
+        getElementById: (id) => refs.get(id) || null,
+    };
+}
+
+function makeGeminiDocumentPreviewFixture({
+    visibleText = 'synthetic_...ini_source',
+    describedBy = null,
+    describedTexts = {},
+    boundaryClass = 'file-preview-container',
+    extraContainerChildren = [],
+    rootDescribedBy = null,
+} = {}) {
+    const doc = makeGeminiDescribedByDoc(describedTexts);
+    const leaf = createGeminiDomElement({
+        tag: 'SPAN',
+        classes: ['gem-attachment-text'],
+        text: visibleText,
+    });
+    const content = createGeminiDomElement({
+        tag: 'SPAN',
+        classes: ['gem-attachment-content'],
+        children: [leaf],
+    });
+    const chip = createGeminiDomElement({ tag: 'MAT-BASIC-CHIP', children: [content] });
+    const gem = createGeminiDomElement({
+        tag: 'GEM-ATTACHMENT',
+        classes: ['gem-attachment'],
+        children: [chip, ...extraContainerChildren],
+    });
+    const container = createGeminiDomElement({
+        tag: 'DIV',
+        classes: boundaryClass ? [boundaryClass] : [],
+        attrs: describedBy ? { 'aria-describedby': describedBy } : {},
+        children: [gem],
+    });
+    const preview = createGeminiDomElement({
+        tag: 'UPLOADER-FILE-PREVIEW',
+        classes: ['file-preview-chip'],
+        children: [container],
+    });
+    const root = createGeminiDomElement({
+        tag: 'FORM',
+        attrs: rootDescribedBy ? { 'aria-describedby': rootDescribedBy } : {},
+        children: [preview],
+    });
+    setGeminiOwnerDocument(root, doc);
+    return { root, doc, leaf, content, chip, gem, container, preview };
+}
+
+test('P1: middle-truncated card uses ancestor aria-describedby exact filename', () => {
+    const fixture = makeGeminiDocumentPreviewFixture({
+        describedBy: 'cdk-describedby-1',
+        describedTexts: { 'cdk-describedby-1': 'synthetic_gemini_source.md' },
+    });
+    const projection = projectGeminiAttachments(
+        fixture.root,
+        ['synthetic_gemini_source.md'],
+        {},
+        () => true,
+    );
+    assert.equal(projection.observedDocuments, 1);
+    assert.equal(projection.missingDocuments, 0);
+    assert.equal(projection.unexpectedDocuments, 0);
+    assert.equal(projection.documentCounts['synthetic_gemini_source.md'], 1);
+});
+
+test('P2: root boundary and class-prefixed card boundary are enforced', () => {
+    const doc = makeGeminiDescribedByDoc({
+        'root-desc': 'synthetic_gemini_source.md',
+        'outer-desc': 'outer_source.md',
+        'full-desc': 'synthetic_gemini_source.md',
+    });
+
+    // Root itself must never be read.
+    const leaf = createGeminiDomElement({ tag: 'SPAN', classes: ['gem-attachment-text'], text: 'synthetic_...ini_source' });
+    const middle = createGeminiDomElement({ tag: 'DIV', classes: ['plain-shell'], children: [leaf] });
+    const root = createGeminiDomElement({ tag: 'FORM', attrs: { 'aria-describedby': 'root-desc' }, children: [middle] });
+    setGeminiOwnerDocument(root, doc);
+    assert.deepEqual(collectGeminiAncestorDescribedByTexts(leaf, root), []);
+    assert.deepEqual(collectGeminiAncestorDescribedByTexts(leaf, null), ['synthetic_gemini_source.md']);
+
+    // Tag-only FILE-PREVIEW-CONTAINER is not the class boundary, so the walk continues upward.
+    const tagOnly = createGeminiDomElement({ tag: 'FILE-PREVIEW-CONTAINER', children: [leaf] });
+    const upperCard = createGeminiDomElement({
+        tag: 'DIV',
+        classes: ['file-preview-container'],
+        attrs: { 'aria-describedby': 'full-desc' },
+        children: [tagOnly],
+    });
+    const upperRoot = createGeminiDomElement({ tag: 'FORM', children: [upperCard] });
+    setGeminiOwnerDocument(upperRoot, doc);
+    assert.deepEqual(collectGeminiAncestorDescribedByTexts(leaf, upperRoot), ['synthetic_gemini_source.md']);
+
+    // Class boundary stops before an outer sibling/ancestor describedby.
+    const classCard = createGeminiDomElement({
+        tag: 'DIV',
+        classes: ['file-preview-container'],
+        attrs: { 'aria-describedby': 'full-desc' },
+        children: [leaf],
+    });
+    const outerWrapper = createGeminiDomElement({
+        tag: 'DIV',
+        classes: ['file-preview-chip'],
+        attrs: { 'aria-describedby': 'outer-desc' },
+        children: [classCard],
+    });
+    const classRoot = createGeminiDomElement({ tag: 'FORM', children: [outerWrapper] });
+    setGeminiOwnerDocument(classRoot, doc);
+    assert.deepEqual(collectGeminiAncestorDescribedByTexts(leaf, classRoot), ['synthetic_gemini_source.md']);
+
+    // Projection-level: the caller must pass root; root's own describedby must not match.
+    const rootOnlyDoc = makeGeminiDescribedByDoc({ 'root-only-desc': 'source.md' });
+    const projectionLeaf = createGeminiDomElement({ tag: 'SPAN', classes: ['gem-attachment-text'], text: 'source_...' });
+    const projectionMiddle = createGeminiDomElement({ tag: 'DIV', classes: ['plain-shell'], children: [projectionLeaf] });
+    const projectionRoot = createGeminiDomElement({
+        tag: 'FORM',
+        attrs: { 'aria-describedby': 'root-only-desc' },
+        children: [projectionMiddle],
+    });
+    setGeminiOwnerDocument(projectionRoot, rootOnlyDoc);
+    const projection = projectGeminiAttachments(projectionRoot, ['source.md'], {}, () => true);
+    assert.equal(projection.observedDocuments, 0);
+    assert.equal(projection.missingDocuments, 1);
+});
+
+test('P3: image card describedby filename remains image-only and preclick passes', () => {
+    const imageSrc = 'blob:https://gemini.google.com/r4-image-1';
+    const image = createGeminiDomElement({
+        tag: 'IMG',
+        src: imageSrc,
+        currentSrc: imageSrc,
+        complete: true,
+        naturalWidth: 512,
+        naturalHeight: 512,
+    });
+    const media = createGeminiDomElement({
+        tag: 'GEM-MEDIA-ATTACHMENT',
+        classes: ['gem-attachment', 'gem-attachment-tile'],
+        children: [createGeminiDomElement({ tag: 'MAT-BASIC-CHIP', children: [image] })],
+    });
+    const doc = makeGeminiDescribedByDoc({ 'img-desc': 'S01.jpeg' });
+    const imageContainer = createGeminiDomElement({
+        tag: 'DIV',
+        classes: ['file-preview-container'],
+        attrs: { 'aria-describedby': 'img-desc' },
+        children: [media],
+    });
+    const imagePreview = createGeminiDomElement({
+        tag: 'UPLOADER-FILE-PREVIEW',
+        classes: ['file-preview-chip'],
+        children: [imageContainer],
+    });
+    const mdFixture = makeGeminiDocumentPreviewFixture({
+        describedBy: 'md-desc',
+        describedTexts: { 'md-desc': 'source.md' },
+    });
+    const root = createGeminiDomElement({ tag: 'FORM', children: [mdFixture.preview, imagePreview] });
+    setGeminiOwnerDocument(root, doc);
+    doc.refs.set('md-desc', createGeminiDomElement({ tag: 'SPAN', text: 'source.md' }));
+
+    const projection = projectGeminiAttachments(root, ['source.md'], {}, () => true);
+    assert.equal(projection.documentCounts['source.md'], 1);
+    assert.equal(projection.missingDocuments, 0);
+    assert.equal(projection.unexpectedDocuments, 0);
+    assert.equal(projection.imageCount, 1);
+    assert.equal(projection.newImageCount, 1);
+    assert.equal(projection.allImagesLoaded, true);
+    const preclick = geminiPreClickVerify(root, ['source.md'], 1, {}, () => true);
+    assert.equal(preclick.ok, true);
+});
+
+test('P4: sibling action-button tooltips never become filename candidates', () => {
+    const editButton = createGeminiDomElement({
+        tag: 'BUTTON',
+        attrs: { 'aria-describedby': 'edit-tip lookalike-tip' },
+    });
+    const fixture = makeGeminiDocumentPreviewFixture({
+        describedBy: 'md-desc',
+        describedTexts: {
+            'md-desc': 'synthetic_gemini_source.md',
+            'edit-tip': '編輯圖片',
+            'lookalike-tip': 'lookalike_source.md',
+        },
+        extraContainerChildren: [editButton],
+    });
+    const projection = projectGeminiAttachments(fixture.root, ['synthetic_gemini_source.md'], {}, () => true);
+    assert.equal(projection.documentCounts['synthetic_gemini_source.md'], 1);
+    assert.equal(projection.unexpectedDocuments, 0);
+    const lookalike = projectGeminiAttachments(fixture.root, ['lookalike_source.md'], {}, () => true);
+    assert.equal(lookalike.observedDocuments, 0);
+    assert.equal(lookalike.missingDocuments, 1);
+    const missing = projectGeminiAttachments(fixture.root, ['missing_source.md'], {}, () => true);
+    assert.equal(missing.missingDocuments, 1);
+});
+
+test('P5: describedby substring/lookalike text remains an exact-match negative', () => {
+    for (const describedText of ['source.md.bak', 'prefix-source.md', 'source-extra.md']) {
+        const fixture = makeGeminiDocumentPreviewFixture({
+            visibleText: 'source_..._source',
+            describedBy: 'lookalike-desc',
+            describedTexts: { 'lookalike-desc': describedText },
+        });
+        const projection = projectGeminiAttachments(fixture.root, ['source.md'], {}, () => true);
+        assert.equal(projection.observedDocuments, 0, describedText);
+        assert.equal(projection.missingDocuments, 1, describedText);
+    }
+});
+
+test('P6: multiline describedby text is never adopted', () => {
+    const fixture = makeGeminiDocumentPreviewFixture({
+        visibleText: 'source_..._source',
+        describedBy: 'multiline-desc',
+        describedTexts: { 'multiline-desc': 'source.md\n編輯圖片' },
+    });
+    const projection = projectGeminiAttachments(fixture.root, ['source.md'], {}, () => true);
+    assert.equal(projection.observedDocuments, 0);
+    assert.equal(projection.missingDocuments, 1);
+});
+
+test('P7: duplicate ancestor descriptions count one document per leaf', () => {
+    const doc = makeGeminiDescribedByDoc({
+        'dup-1': 'source.md',
+        'dup-2': 'source.md',
+    });
+    const leaf = createGeminiDomElement({ tag: 'SPAN', classes: ['gem-attachment-text'], text: 'source_...' });
+    const inner = createGeminiDomElement({
+        tag: 'DIV',
+        classes: ['plain-inner'],
+        attrs: { 'aria-describedby': 'dup-1' },
+        children: [leaf],
+    });
+    const outer = createGeminiDomElement({
+        tag: 'DIV',
+        classes: ['plain-outer'],
+        attrs: { 'aria-describedby': 'dup-2' },
+        children: [inner],
+    });
+    const root = createGeminiDomElement({ tag: 'FORM', children: [outer] });
+    setGeminiOwnerDocument(root, doc);
+    const projection = projectGeminiAttachments(root, ['source.md'], {}, () => true);
+    assert.equal(projection.observedDocuments, 1);
+    assert.equal(projection.documentCounts['source.md'], 1);
+    assert.equal(projection.unexpectedDocuments, 0);
+});
+
+test('P8: missing idrefs and missing getElementById fail closed without throwing', () => {
+    const missingRef = makeGeminiDocumentPreviewFixture({
+        describedBy: 'missing-id',
+        describedTexts: {},
+    });
+    const projection = projectGeminiAttachments(missingRef.root, ['source.md'], {}, () => true);
+    assert.equal(projection.observedDocuments, 0);
+    assert.equal(projection.missingDocuments, 1);
+
+    const noLookupDoc = {};
+    setGeminiOwnerDocument(missingRef.root, noLookupDoc);
+    assert.doesNotThrow(() => collectGeminiAncestorDescribedByTexts(missingRef.leaf, missingRef.root));
+    const noLookupProjection = projectGeminiAttachments(missingRef.root, ['source.md'], {}, () => true);
+    assert.equal(noLookupProjection.observedDocuments, 0);
+    assert.equal(noLookupProjection.missingDocuments, 1);
+});
+
+test('P9: exact/dedup/negative contracts and empty shells remain intact', () => {
+    assert.equal(typeof collectGeminiAncestorDescribedByTexts, 'function');
+    assert.equal(geminiMatchesExactFilename('source-8f813507 (1)', 'source-8f813507.md'), true);
+    assert.equal(geminiMatchesExactFilename('source-8f813507 (0)', 'source-8f813507.md'), false);
+    assert.equal(geminiMatchesExactFilename('source-8f813507-extra', 'source-8f813507.md'), false);
+    assert.equal(geminiMatchesExactFilename('prefix-source-8f813507.md', 'source-8f813507.md'), false);
+    const emptyRoot = createGeminiDomElement({
+        tag: 'FORM',
+        children: [createGeminiDomElement({
+            tag: 'DIV',
+            classes: ['attachment-preview-wrapper'],
+            children: [],
+        })],
+    });
+    const projection = projectGeminiAttachments(emptyRoot, ['source.md'], {}, () => true);
+    assert.equal(projection.unmatchedDocCount, 0);
+    assert.equal(projection.missingDocuments, 1);
 });

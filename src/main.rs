@@ -7262,6 +7262,132 @@ console.log(JSON.stringify(results));
     }
 
     #[test]
+    fn gemini_image_mode_recheck_is_inline_before_send_click_and_optional() {
+        let baseline = AttachmentBaseline::default();
+        let image_script =
+            build_gemini_prompt_submission_script("make an image", &baseline, &[], 0, true)
+                .unwrap();
+        let image_check = image_script
+            .find("verifyImageToolSelected(preClickOwned.root)")
+            .expect("image requests must re-read the tool in the click task");
+        let click = image_script
+            .find("button.click();")
+            .expect("submission script must click the owned send button");
+        assert!(image_check < click);
+        assert!(image_script.contains("if (requireImageTool)"));
+        assert!(image_script.contains("safe: Gemini image tool pre-click verification failed"));
+
+        let text_script =
+            build_gemini_prompt_submission_script("summarize the image", &baseline, &[], 0, false)
+                .unwrap();
+        assert!(text_script.contains("const requireImageTool = false;"));
+        assert!(text_script.contains("if (requireImageTool)"));
+    }
+
+    #[test]
+    fn gemini_submit_vm_blocks_image_when_chip_disappears_but_text_reaches_send_button() {
+        let baseline = AttachmentBaseline::default();
+        let harness = r#"
+const vm = require('node:vm');
+const { script, requireImageTool } = JSON.parse(process.argv[1]);
+let clicks = 0;
+const box = { width: 10, height: 10 };
+const button = {
+  disabled: false,
+  getAttribute(name) { return name === 'aria-disabled' ? 'false' : ''; },
+  getBoundingClientRect() { return box; },
+  matches() { return false; },
+  click() { clicks += 1; throw new Error('test-send-sentinel'); },
+};
+const root = {
+  querySelectorAll() { return []; },
+  querySelector() { return button; },
+  contains(node) { return node === button; },
+  matches(selector) { return selector === 'input-area-v2'; },
+};
+const composer = {
+  value: 'vm test prompt',
+  innerText: 'vm test prompt',
+  textContent: 'vm test prompt',
+  getAttribute(name) { return name === 'aria-disabled' ? 'false' : ''; },
+  getBoundingClientRect() { return box; },
+  closest(selector) { return selector === 'input-area-v2' ? root : null; },
+};
+const document = {
+  body: {},
+  documentElement: {},
+  querySelector() { return composer; },
+  querySelectorAll(selector) {
+    if (selector === 'user-query' || selector === '[role="alert"]') return [];
+    if (selector === 'input-area-v2') return [root];
+    return [];
+  },
+};
+const window = {
+  location: { origin: 'https://gemini.google.com' },
+  getComputedStyle() { return { display: 'block', visibility: 'visible', opacity: '1' }; },
+};
+const context = { window, document, URL, setTimeout, clearTimeout, console };
+(async () => {
+  const run = vm.runInNewContext(script, context);
+  run();
+  for (let i = 0; i < 100 && (!window.__submit_status || window.__submit_status === 'pending'); i += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 1));
+  }
+  console.log(JSON.stringify({ status: window.__submit_status, clicks, requireImageTool }));
+})();
+"#;
+
+        let run_case = |require_image_tool: bool| {
+            let script = build_gemini_prompt_submission_script(
+                "vm test prompt",
+                &baseline,
+                &[],
+                0,
+                require_image_tool,
+            )
+            .unwrap();
+            let input = serde_json::json!({
+                "script": script,
+                "requireImageTool": require_image_tool,
+            })
+            .to_string();
+            let output = Command::new("node")
+                .arg("-e")
+                .arg(harness)
+                .arg(input)
+                .output()
+                .expect("node vm harness should run");
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            serde_json::from_slice::<Value>(&output.stdout).unwrap()
+        };
+
+        let image_result = run_case(true);
+        assert_eq!(image_result["requireImageTool"], true);
+        assert_eq!(image_result["clicks"], 0);
+        assert!(
+            image_result["status"]
+                .as_str()
+                .unwrap()
+                .contains("safe: Gemini image tool pre-click verification failed")
+        );
+
+        let text_result = run_case(false);
+        assert_eq!(text_result["requireImageTool"], false);
+        assert_eq!(text_result["clicks"], 1);
+        assert!(
+            text_result["status"]
+                .as_str()
+                .unwrap()
+                .contains("safe: Gemini submission verification failed")
+        );
+    }
+
+    #[test]
     fn chatgpt_chat_mode_contract_switches_only_through_a_bounded_toggle() {
         let script = chatgpt_chat_mode_script();
 
@@ -15882,6 +16008,65 @@ fn switch_model(
     Ok(outcome)
 }
 
+fn run_gemini_image_tool_check(config_path: &str, enable_if_needed: bool) -> Result<(), String> {
+    let action = if enable_if_needed {
+        r#"ensureImageToolSelected(document)"#
+    } else {
+        r#"Promise.resolve(verifyImageToolSelected(document))"#
+    };
+    let js = format!(
+        r#"() => {{
+            const module = undefined;
+            {}
+            window.__ask_bridge_gemini_image_tool_status_v1 = 'pending';
+            (async () => {{
+                try {{
+                    const result = await {};
+                    window.__ask_bridge_gemini_image_tool_status_v1 = result && result.ok
+                        ? 'success:' + String(result.status || 'verified')
+                        : 'error:' + String((result && result.reason) || 'verification_failed');
+                }} catch (_) {{
+                    window.__ask_bridge_gemini_image_tool_status_v1 = 'error:verification_exception';
+                }}
+            }})();
+            return true;
+        }}"#,
+        include_str!("gemini_image_mode.js"),
+        action
+    );
+    let start = call_mcp_tool(
+        config_path,
+        "evaluate_script",
+        serde_json::json!({"function": js}),
+    )?;
+    if !parse_script_result(&start)?.as_bool().unwrap_or(false) {
+        return Err("Gemini image tool verification did not start".to_string());
+    }
+
+    for _ in 0..80 {
+        thread::sleep(Duration::from_millis(100));
+        let probe = call_mcp_tool(
+            config_path,
+            "evaluate_script",
+            serde_json::json!({
+                "function": "() => window.__ask_bridge_gemini_image_tool_status_v1 || 'pending'"
+            }),
+        )?;
+        let status = parse_script_result(&probe)?
+            .as_str()
+            .map(str::to_string)
+            .unwrap_or_else(|| "pending".to_string());
+        if status == "pending" {
+            continue;
+        }
+        if status.starts_with("success:") {
+            return Ok(());
+        }
+        return Err(format!("Gemini image tool verification failed ({status})"));
+    }
+    Err("Gemini image tool verification timed out".to_string())
+}
+
 /// ChatGPT splits its composer into "Chat" and "Work" modes. ask-bridge targets
 /// Chat, so switch back when the home composer is left in Work mode. Any
 /// unrecognised toggle shape is left untouched and the current composer is used.
@@ -16845,6 +17030,7 @@ fn build_gemini_prompt_submission_script(
     baseline: &AttachmentBaseline,
     expected_document_names: &[String],
     expected_image_count: usize,
+    require_image_tool: bool,
 ) -> Result<String, String> {
     let prompt_json =
         serde_json::to_string(prompt).map_err(|_| "Failed to serialize prompt text".to_string())?;
@@ -16870,6 +17056,7 @@ fn build_gemini_prompt_submission_script(
         const baselineUnmatchedDocCount = __BASELINE_UNMATCHED_DOC_COUNT__;
         const baselineImageSrcs = __BASELINE_IMAGE_SRCS__;
         const expectedImageCount = __EXPECTED_IMAGE_COUNT__;
+        const requireImageTool = __REQUIRE_IMAGE_TOOL__;
         const verifyPromptEcho = __PROMPT_ECHO_VERIFIER__;
         const normalize = (value) => String(value || '')
             .normalize('NFC')
@@ -16895,6 +17082,7 @@ fn build_gemini_prompt_submission_script(
         });
         const module = undefined;
 __GEMINI_ATTACHMENT_PROJECTION_JS__
+__GEMINI_IMAGE_MODE_JS__
         const resolveOwnedComposer = () => {
             const owned = resolveGeminiComposerRoot(document, composerSelectors, isVisibleAndEnabled);
             return owned;
@@ -16971,6 +17159,13 @@ __GEMINI_ATTACHMENT_PROJECTION_JS__
                     window.__submit_status = 'safe: Gemini attachment pre-click verification failed (' + attCheck.reason + ')';
                     return;
                 }
+                if (requireImageTool) {
+                    const imageToolCheck = verifyImageToolSelected(preClickOwned.root);
+                    if (!imageToolCheck.ok) {
+                        window.__submit_status = 'safe: Gemini image tool pre-click verification failed (' + imageToolCheck.reason + ')';
+                        return;
+                    }
+                }
 
                 const providerFailureAtStart = providerFailureVisible();
                 button.click();
@@ -17023,6 +17218,7 @@ __GEMINI_ATTACHMENT_PROJECTION_JS__
     )
     .replace("__BASELINE_IMAGE_SRCS__", &baseline_image_srcs_json)
     .replace("__EXPECTED_IMAGE_COUNT__", &expected_image_count.to_string())
+    .replace("__REQUIRE_IMAGE_TOOL__", if require_image_tool { "true" } else { "false" })
     .replace(
         "__STOP_SELECTORS__",
         Provider::Gemini.stop_button_selectors_json(),
@@ -17034,7 +17230,8 @@ __GEMINI_ATTACHMENT_PROJECTION_JS__
     .replace(
         "__GEMINI_ATTACHMENT_PROJECTION_JS__",
         include_str!("gemini_attachment_projection.js"),
-    ))
+    )
+    .replace("__GEMINI_IMAGE_MODE_JS__", include_str!("gemini_image_mode.js")))
 }
 
 fn submit_gemini_regular_prompt(
@@ -17043,6 +17240,7 @@ fn submit_gemini_regular_prompt(
     baseline: &AttachmentBaseline,
     expected_document_names: &[String],
     expected_image_count: usize,
+    require_image_tool: bool,
     verbose: bool,
 ) -> Result<String, PromptSubmissionFailure> {
     insert_gemini_prompt_text(config_path, prompt, verbose)
@@ -17052,6 +17250,7 @@ fn submit_gemini_regular_prompt(
         baseline,
         expected_document_names,
         expected_image_count,
+        require_image_tool,
     )
     .map_err(PromptSubmissionFailure::safe)?;
     let started = call_mcp_tool(
@@ -17080,6 +17279,7 @@ fn submit_prompt_to_provider(
     attachment_baseline: Option<&AttachmentBaseline>,
     expected_document_names: &[String],
     expected_image_count: usize,
+    require_image_tool: bool,
     verbose: bool,
 ) -> Result<String, PromptSubmissionFailure> {
     if provider == Provider::ChatGpt
@@ -17102,6 +17302,7 @@ fn submit_prompt_to_provider(
             attachment_baseline.unwrap_or(&default_baseline),
             expected_document_names,
             expected_image_count,
+            require_image_tool,
             verbose,
         );
     }
@@ -19311,6 +19512,15 @@ fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
         std::process::exit(1);
     }
 
+    if provider == Provider::Gemini
+        && expected_output_type == ExpectedOutputType::Image
+        && !cli.verify_attachments_only
+        && let Err(error) = run_gemini_image_tool_check(&config_path, true)
+    {
+        eprintln!("Error: Gemini image tool pre-upload verification failed: {error}");
+        std::process::exit(1);
+    }
+
     // --verify-attachments-only: upload and verify attachments, then exit
     // without typing or submitting a prompt.  Receipt prompt_submission stays
     // not_started.
@@ -19383,7 +19593,12 @@ fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
             }
             Ok(())
         },
-        || establish_response_baseline(&config_path, provider),
+        || {
+            if provider == Provider::Gemini && expected_output_type == ExpectedOutputType::Image {
+                run_gemini_image_tool_check(&config_path, false)?;
+            }
+            establish_response_baseline(&config_path, provider)
+        },
         || {
             if command_verbose {
                 println!("Setting prompt text and submitting...");
@@ -19401,6 +19616,7 @@ fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
                 captured_baseline.as_ref(),
                 &expected_document_names,
                 cli.images.len(),
+                provider == Provider::Gemini && expected_output_type == ExpectedOutputType::Image,
                 command_verbose,
             )
             .map_err(|error| error.with_context("Text entry or submission failed"))
